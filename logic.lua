@@ -179,7 +179,7 @@ return function(ctx)
             if isOpen then
                 local canReach = true
                 if ScopeReach_m and ScopeReach_m.canShoot then
-                    local ok, res = pcall(ScopeReach_m.canShoot, player, st.startZ + 4)
+                    local ok, res = pcall(ScopeReach_m.canShoot, player, st.startZ + 16)
                     if ok then canReach = res end
                 end
                 if canReach then
@@ -333,41 +333,46 @@ return function(ctx)
                             task.wait(0.35)
                         end
 
-                        local stageIdx = Logic.GetSelectedStageIndex()
-                        local ok, list = pcall(HerdList.InvokeServer, HerdList, stageIdx)
-                        if ok and type(list) == "table" then
-                            local target = nil
-                            for _, animal in ipairs(list) do
-                                if not skippedHerdIds[animal.Id] and Logic.PassesAnimalFilter(animal) then
-                                    local z = animal.Z or Data.STAGES[stageIdx].startZ
-                                    local inRange = true
-                                    if ScopeReach_m and ScopeReach_m.canShoot then
-                                        local rOk, rRes = pcall(ScopeReach_m.canShoot, player, z)
-                                        if rOk then inRange = rRes end
-                                    end
-                                    if inRange then
-                                        target = animal
-                                        break
-                                    end
-                                end
-                            end
+                        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+                        local startStage = Logic.GetSelectedStageIndex()
+                        local endStage = isAuto and 1 or startStage
+                        local target, targetStage = nil, startStage
 
-                            if target then
-                                local z = target.Z or Data.STAGES[stageIdx].startZ
-                                if ScopeUse then
-                                    local zoom = (ScopeReach_m and ScopeReach_m.zoomOf and ScopeReach_m.zoomOf(player))
-                                        or player:GetAttribute("ScopeZoom")
-                                        or 10
-                                    pcall(function() ScopeUse:FireServer(zoom) end)
+                        for sIdx = startStage, endStage, -1 do
+                            local ok, list = pcall(HerdList.InvokeServer, HerdList, sIdx)
+                            if ok and type(list) == "table" then
+                                for _, animal in ipairs(list) do
+                                    if not skippedHerdIds[animal.Id] and Logic.PassesAnimalFilter(animal) then
+                                        local z = animal.Z or Data.STAGES[sIdx].startZ
+                                        local inRange = true
+                                        if ScopeReach_m and ScopeReach_m.canShoot then
+                                            local rOk, rRes = pcall(ScopeReach_m.canShoot, player, z)
+                                            if rOk then inRange = rRes end
+                                        end
+                                        if inRange then
+                                            target = animal
+                                            targetStage = sIdx
+                                            break
+                                        end
+                                    end
                                 end
-                                if ShotFx then
-                                    pcall(function() ShotFx:FireServer(Vector3.new(0, target.Y or 0, z)) end)
-                                end
-                                nextAllowedShotAt = os.clock() + math.max(States.snipeDelay or 4.1, 0.4)
-                                pcall(function() HerdShoot:FireServer(target.Id) end)
-                            else
-                                nextAllowedShotAt = os.clock() + 0.5
                             end
+                            if target then break end
+                        end
+
+                        if target then
+                            local z = target.Z or Data.STAGES[targetStage].startZ
+                            if ScopeUse then
+                                local zoom = (ScopeReach_m and ScopeReach_m.zoomOf and ScopeReach_m.zoomOf(player))
+                                    or player:GetAttribute("ScopeZoom")
+                                    or 10
+                                pcall(function() ScopeUse:FireServer(zoom) end)
+                            end
+                            if ShotFx then
+                                pcall(function() ShotFx:FireServer(Vector3.new(0, target.Y or 0, z)) end)
+                            end
+                            nextAllowedShotAt = os.clock() + math.max(States.snipeDelay or 4.1, 0.4)
+                            pcall(function() HerdShoot:FireServer(target.Id) end)
                         else
                             nextAllowedShotAt = os.clock() + 0.5
                         end
