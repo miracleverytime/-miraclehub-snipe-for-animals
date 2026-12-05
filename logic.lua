@@ -46,12 +46,15 @@ return function(ctx)
     local HerdShoot        = getRemote("HerdShoot")
     local HerdKill         = getRemote("HerdKill")
     local HerdRefused      = getRemote("HerdRefused")
+    local ShotFx           = getRemote("ShotFx")
+    local ScopeUse         = getRemote("ScopeUse")
     local EggAction        = getRemote("EggAction")
     local GunShopBuy       = getRemote("GunShopBuy")
     local GunShopEquip     = getRemote("GunShopEquip")
     local FarmUpgrade      = getRemote("FarmUpgrade")
     local AfkUpgrade       = getRemote("AfkUpgrade")
     local AfkBoost         = getRemote("AfkBoost")
+    local AfkLeave         = getRemote("AfkLeave")
     local Bounty           = getRemote("Bounty")
     local FreeChestClaim   = getRemote("FreeChestClaim")
     local OfflineEarnings  = getRemote("OfflineEarnings")
@@ -320,10 +323,14 @@ return function(ctx)
                     task.wait(math.min(nextAllowedShotAt - now, 0.25))
                 else
                     pcall(function()
+                        if player:GetAttribute("AfkTraining") == true and AfkLeave then
+                            AfkLeave:FireServer()
+                            task.wait(0.45)
+                        end
                         Logic.EnsureGunEquipped()
                         if States.autoStandScopeLine and player:GetAttribute("OnScopeLine") ~= true then
                             Logic.TeleportToScopeLine()
-                            task.wait(0.25)
+                            task.wait(0.35)
                         end
 
                         local stageIdx = Logic.GetSelectedStageIndex()
@@ -346,6 +353,16 @@ return function(ctx)
                             end
 
                             if target then
+                                local z = target.Z or Data.STAGES[stageIdx].startZ
+                                if ScopeUse then
+                                    local zoom = (ScopeReach_m and ScopeReach_m.zoomOf and ScopeReach_m.zoomOf(player))
+                                        or player:GetAttribute("ScopeZoom")
+                                        or 10
+                                    pcall(function() ScopeUse:FireServer(zoom) end)
+                                end
+                                if ShotFx then
+                                    pcall(function() ShotFx:FireServer(Vector3.new(0, target.Y or 0, z)) end)
+                                end
                                 nextAllowedShotAt = os.clock() + math.max(States.snipeDelay or 4.1, 0.4)
                                 pcall(function() HerdShoot:FireServer(target.Id) end)
                             else
