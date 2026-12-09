@@ -29,7 +29,11 @@ return function(ctx)
         local _, _, setAutoSnipeVisual = CreateToggle(snipeContent, "Auto Snipe Animals", "autoSnipe",
             "Auto opens scope, aims at highest-value reachable animal & shoots",
             function(state)
-                if not state and Logic.OnAutoSnipeStopped then
+                if state then
+                    if Logic.MinimizeMenuOnPC then
+                        Logic.MinimizeMenuOnPC()
+                    end
+                elseif Logic.OnAutoSnipeStopped then
                     Logic.OnAutoSnipeStopped(true)
                 end
             end)

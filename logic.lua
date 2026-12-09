@@ -568,6 +568,63 @@ return function(ctx)
         }):Play()
     end
 
+    function Logic.MinimizeMenuOnPC()
+        if ctx.isMobile then return end
+        task.delay(0.20, function()
+            if _G._MiracleHubSession ~= SESSION then return end
+            if not States.autoSnipe then return end
+
+            local screenGui = ctx.ScreenGui or (playerGui and playerGui:FindFirstChild("MiracleHub"))
+            local mainFrame = ctx.MainFrame or (screenGui and screenGui:FindFirstChild("MainFrame"))
+            local pill = screenGui and screenGui:FindFirstChild("MinimizedPill")
+
+            -- Wait out bootstrap's 0.45s restore completion delay if menu was just restored
+            if ctx.isMinimized and mainFrame and mainFrame.Visible and not (pill and pill.Visible) then
+                task.wait(0.28)
+                if _G._MiracleHubSession ~= SESSION or not States.autoSnipe then return end
+            end
+
+            if ctx.isMinimized then return end
+            if pill and pill.Visible then return end
+            if mainFrame and not mainFrame.Visible then return end
+
+            if type(ctx.DoMinimize) == "function" then
+                pcall(ctx.DoMinimize)
+                if ctx.isMinimized then return end
+            end
+
+            local minBtn = ctx.MinimizeButton
+            if minBtn then
+                if type(firesignal) == "function" then
+                    pcall(firesignal, minBtn.MouseButton1Click)
+                    if ctx.isMinimized then return end
+                end
+                if type(getconnections) == "function" then
+                    local ok, conns = pcall(getconnections, minBtn.MouseButton1Click)
+                    if ok and type(conns) == "table" then
+                        for _, c in ipairs(conns) do
+                            pcall(function()
+                                if c.Fire then
+                                    c:Fire()
+                                elseif c.Function then
+                                    c.Function()
+                                end
+                            end)
+                        end
+                        if ctx.isMinimized then return end
+                    end
+                end
+            end
+
+            pcall(function()
+                local vim = game:GetService("VirtualInputManager")
+                vim:SendKeyEvent(true, Enum.KeyCode.Insert, false, game)
+                task.wait(0.03)
+                vim:SendKeyEvent(false, Enum.KeyCode.Insert, false, game)
+            end)
+        end)
+    end
+
     function Logic.OnAutoSnipeStopped(exitScopeToo)
         wasAutoSniping = false
         scopeEnteredInSession = false
