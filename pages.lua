@@ -27,7 +27,7 @@ return function(ctx)
     ctx.registerPage("Automation", function()
         local _, snipeContent = CreateSectionCard(" Auto Snipe", 1, Colors.Success)
         CreateToggle(snipeContent, "Auto Snipe Animals", "autoSnipe",
-            "Automatically snipes animals within your gun's range")
+            "Auto opens scope, aims at highest-value reachable animal & shoots")
         CreateToggle(snipeContent, "Auto Stand at Scope Line", "autoStandScopeLine",
             "Moves you onto the Scope Zone if required by the server")
         CreateDropdown(snipeContent, "Target Stage", Data.STAGE_OPTIONS, "snipeStage")

@@ -34,8 +34,13 @@ return function(ctx)
     local Eggs_m        = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Eggs"))
     local Farm_m        = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Farm"))
     local AnimalIndex_m = safeRequire(SharedFolder and SharedFolder:FindFirstChild("AnimalIndex"))
+    local WorldEvent_m  = safeRequire(SharedFolder and SharedFolder:FindFirstChild("WorldEvent"))
     local ClientFolder  = player:WaitForChild("PlayerScripts"):FindFirstChild("Client")
-    local Inventory_m   = safeRequire(ClientFolder and ClientFolder:FindFirstChild("Inventory"))
+    local Inventory_m        = safeRequire(ClientFolder and ClientFolder:FindFirstChild("Inventory"))
+    local Scope_m            = safeRequire(ClientFolder and ClientFolder:FindFirstChild("Scope"))
+    local ShotCutscene_m     = safeRequire(ClientFolder and ClientFolder:FindFirstChild("ShotCutscene"))
+    local ScreenFade_m       = safeRequire(ClientFolder and ClientFolder:FindFirstChild("ScreenFade"))
+    local LuckySnipeSwitch_m = safeRequire(ClientFolder and ClientFolder:FindFirstChild("LuckySnipeSwitch"))
 
     -- ====================== REMOTE REFS ======================
     local function getRemote(name)
@@ -43,11 +48,13 @@ return function(ctx)
     end
 
     local HerdList         = getRemote("HerdList")
+    local HerdSpawn        = getRemote("HerdSpawn")
     local HerdShoot        = getRemote("HerdShoot")
     local HerdKill         = getRemote("HerdKill")
     local HerdRefused      = getRemote("HerdRefused")
     local ShotFx           = getRemote("ShotFx")
     local ScopeUse         = getRemote("ScopeUse")
+    local GunMissing       = getRemote("GunMissing")
     local EggAction        = getRemote("EggAction")
     local GunShopBuy       = getRemote("GunShopBuy")
     local GunShopEquip     = getRemote("GunShopEquip")
@@ -179,7 +186,7 @@ return function(ctx)
             if isOpen then
                 local canReach = true
                 if ScopeReach_m and ScopeReach_m.canShoot then
-                    local ok, res = pcall(ScopeReach_m.canShoot, player, st.startZ + 16)
+                    local ok, res = pcall(ScopeReach_m.canShoot, player, st.startZ + 4)
                     if ok then canReach = res end
                 end
                 if canReach then
@@ -217,6 +224,47 @@ return function(ctx)
             end
         end
         return true
+    end
+
+    function Logic.GetAnimalValue(animal, liveModel)
+        if type(animal) ~= "table" or not animal.Name then return 0, 0 end
+        local cash = 0
+        if Eggs_m and Eggs_m.petCash then
+            local ok, res = pcall(Eggs_m.petCash, animal.Name)
+            if ok and type(res) == "number" then
+                cash = res
+            end
+        end
+
+        local tier = nil
+        if Eggs_m and Eggs_m.tierOf then
+            local ok, res = pcall(Eggs_m.tierOf, animal.Name)
+            if ok and type(res) == "string" then
+                tier = res
+            end
+        elseif Eggs_m and Eggs_m.info then
+            local ok, info = pcall(Eggs_m.info, animal.Name)
+            if ok and type(info) == "table" then
+                tier = info.tier
+            end
+        end
+
+        local stageIdx = tonumber(animal.Stage) or 1
+        if cash <= 0 and (animal.Name == "Mystery" or tier == "Mystery") then
+            local stageBase = (Eggs_m and Eggs_m.StageCash and Eggs_m.StageCash[stageIdx]) or stageIdx
+            local mult = (Eggs_m and tonumber(Eggs_m.MysteryTimes)) or 5
+            cash = stageBase * mult * 10
+        end
+
+        local scale = tonumber(animal.Scale or animal.Size)
+            or (liveModel and tonumber(liveModel:GetAttribute("Scale")))
+            or 1
+        if scale and scale > 0 then
+            cash = cash * scale
+        end
+
+        local tierRank = (tier and Eggs_m and Eggs_m.TierRank and Eggs_m.TierRank[tier]) or 0
+        return cash, tierRank
     end
 
     -- ====================== ACTION HELPERS ======================
@@ -265,26 +313,458 @@ return function(ctx)
     end
 
     -- ====================== AUTOMATION LOOPS ======================
-    -- 1. Auto Snipe Loop (KillLock + HerdKill/HerdRefused aware)
+    -- 1. Auto Snipe Loop (Auto Scope + Value-Sorted Auto Aim + HerdShoot boolean fix)
+    local AUTO_AIM_STEP_NAME = "MiracleHubAutoAim"
+    pcall(function() RunService:UnbindFromRenderStep(AUTO_AIM_STEP_NAME) end)
+
     local nextAllowedShotAt = 0
-    local skippedHerdIds = {}
-    local killConn, refusedConn
+    local deadHerdIds       = {}
+    local tempSkipUntil     = {}
+    local shotStageByHerdId = {}
+    local herdEntriesById   = {}
+    local lastStagePollAt   = 0
+    local lastPruneAt       = os.clock()
+
+    local currentTarget          = nil
+    local currentAimPos          = nil
+    local currentAimDir          = nil
+    local isAimLocked            = false
+    local targetAcquiredAt       = 0
+    local wasAutoSniping         = false
+    local lastSnipeStageSetting  = nil
+
+    local _getupvalue = (debug and debug.getupvalue) or getupvalue
+
+    local function getScopeInternalState()
+        if not (_getupvalue and Scope_m and Scope_m.isActive) then return nil end
+        local ok, st = pcall(_getupvalue, Scope_m.isActive, 1)
+        if ok and type(st) == "table" and st.head and st.centerYaw then
+            return st
+        end
+        return nil
+    end
+
+    local function getHerdViewModelsById()
+        local map = {}
+        local hv = workspace:FindFirstChild("HerdView")
+        if hv then
+            for _, m in ipairs(hv:GetChildren()) do
+                if m:IsA("Model") then
+                    local id = m:GetAttribute("HerdId")
+                    if id then
+                        map[id] = m
+                    end
+                end
+            end
+        end
+        return map
+    end
+
+    local function computeEntryAimPosition(entry, liveModel, serverNow)
+        if liveModel and liveModel.Parent then
+            local hb = liveModel:FindFirstChild("Hitbox")
+            if hb and hb:IsA("BasePart") then
+                return hb.Position
+            end
+            return liveModel:GetPivot().Position + Vector3.new(0, 2.2, 0)
+        end
+        if Herd_m and Herd_m.pose then
+            local ok, cf = pcall(Herd_m.pose, entry, serverNow or workspace:GetServerTimeNow())
+            if ok and typeof(cf) == "CFrame" then
+                local h = 5
+                if Herd_m.walkHeight and entry.Name then
+                    local hOk, hRes = pcall(Herd_m.walkHeight, entry.Name)
+                    if hOk and type(hRes) == "number" then h = hRes end
+                end
+                return cf.Position + Vector3.new(0, h * 0.45, 0)
+            end
+        end
+        return nil
+    end
+
+    local function updateScopeZoomForZ(targetZ)
+        if not (Scope_m and Scope_m.isActive and Scope_m.isActive() and Scope_m.setZoomDrag) then
+            return
+        end
+        local st = getScopeInternalState()
+        local startZ = 24
+        local maxTravelZ = nil
+        if st and st.head and st.flight and type(st.flyTo) == "number" then
+            if type(st.target) == "number" and st.target <= 1.05 then
+                pcall(Scope_m.setZoomDrag, 0)
+                return
+            end
+            startZ = st.head.Position.Z
+            maxTravelZ = math.max(st.flight.Z * st.flyTo, 1)
+        elseif ScopeReach_m and ScopeReach_m.flight and Scope_m.zoomTarget then
+            local okZ, zt = pcall(Scope_m.zoomTarget)
+            if okZ and type(zt) == "number" then
+                local okF, fl = pcall(ScopeReach_m.flight, zt)
+                if okF and type(fl) == "number" then
+                    maxTravelZ = math.max(fl, 1)
+                end
+            end
+        end
+        if not maxTravelZ then return end
+
+        local desiredCamZ = targetZ - 68
+        local way = math.clamp((desiredCamZ - startZ) / maxTravelZ, 0, 1)
+        pcall(Scope_m.setZoomDrag, way)
+    end
+
+    local function ensureReadyAndScoped()
+        if WorldEvent_m and WorldEvent_m.active then
+            local okE, active = pcall(WorldEvent_m.active)
+            if okE and active then
+                return false
+            end
+        end
+
+        if ShotCutscene_m and ShotCutscene_m.isPlaying then
+            local okC, playing = pcall(ShotCutscene_m.isPlaying)
+            if okC and playing then
+                if ShotCutscene_m.cancel then pcall(ShotCutscene_m.cancel) end
+                if ScreenFade_m and ScreenFade_m.clear then pcall(ScreenFade_m.clear, 0.1) end
+                task.wait(0.15)
+            end
+        end
+
+        if player:GetAttribute("AfkTraining") == true and AfkLeave then
+            pcall(function() AfkLeave:FireServer() end)
+            task.wait(0.45)
+        end
+
+        if not Logic.EnsureGunEquipped() then
+            if GunMissing then
+                pcall(function() GunMissing:FireServer() end)
+                task.wait(0.4)
+            end
+            Logic.EnsureGunEquipped()
+        end
+
+        local isAutoStage = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+        if isAutoStage and ScopeUse then
+            local curUse = tonumber(player:GetAttribute("ScopeUse"))
+            if curUse and curUse < 0.999 then
+                pcall(function() ScopeUse:FireServer(1) end)
+                task.wait(0.1)
+            end
+        end
+
+        if States.autoStandScopeLine and player:GetAttribute("OnScopeLine") ~= true then
+            local linePos, lineFacing = Data.LOCATIONS.ScopeLine, Vector3.new(0, 0, 1)
+            if ScopeReach_m and ScopeReach_m.lines and ScopeReach_m.lineOf then
+                local okL, lines = pcall(ScopeReach_m.lines)
+                if okL and type(lines) == "table" and lines[1] then
+                    local okO, p, f = pcall(ScopeReach_m.lineOf, lines[1])
+                    if okO and typeof(p) == "Vector3" and typeof(f) == "Vector3" then
+                        linePos, lineFacing = p, f
+                    end
+                end
+            end
+            Logic.TeleportTo(CFrame.lookAt(linePos + Vector3.new(0, 3.2, 0), linePos + Vector3.new(0, 3.2, 0) + lineFacing))
+
+            local waitStart = os.clock()
+            while os.clock() - waitStart < 0.9 do
+                if player:GetAttribute("OnScopeLine") == true then break end
+                task.wait(0.08)
+            end
+        end
+
+        if Scope_m and Scope_m.isActive then
+            local okS, active = pcall(Scope_m.isActive)
+            if okS and not active then
+                if Scope_m.inScene then
+                    local okSc, inSc = pcall(Scope_m.inScene)
+                    if okSc and inSc then
+                        task.wait(0.2)
+                        return false
+                    end
+                end
+                if ShotCutscene_m and ShotCutscene_m.isPlaying then
+                    local okPl, pl = pcall(ShotCutscene_m.isPlaying)
+                    if okPl and pl then
+                        task.wait(0.25)
+                        return Scope_m.isActive()
+                    end
+                end
+
+                local facing = Vector3.new(0, 0, 1)
+                if ScopeReach_m and ScopeReach_m.lines and ScopeReach_m.lineOf then
+                    local okL, lines = pcall(ScopeReach_m.lines)
+                    if okL and type(lines) == "table" and lines[1] then
+                        local okO, _, f = pcall(ScopeReach_m.lineOf, lines[1])
+                        if okO and typeof(f) == "Vector3" then
+                            facing = f
+                        end
+                    end
+                end
+                if Scope_m.enter then
+                    pcall(Scope_m.enter, {
+                        yaw = math.atan2(-facing.X, -facing.Z),
+                        pitch = math.rad(-4),
+                        introDelay = 0,
+                    })
+                    task.wait(0.15)
+                end
+            end
+        end
+
+        if ScreenFade_m and ScreenFade_m.isBlack and ScreenFade_m.clear then
+            local okB, isBlk = pcall(ScreenFade_m.isBlack)
+            if okB and isBlk then
+                pcall(ScreenFade_m.clear, 0.15)
+            end
+        end
+
+        return true
+    end
+
+    local function pollReachableStages()
+        if not HerdList then return end
+        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+        local maxStage = Logic.GetSelectedStageIndex()
+        local minStage = isAuto and 1 or maxStage
+
+        local pending = 0
+        local results = {}
+        for sIdx = maxStage, minStage, -1 do
+            pending = pending + 1
+            task.spawn(function()
+                local ok, list = pcall(HerdList.InvokeServer, HerdList, sIdx)
+                if ok and type(list) == "table" then
+                    results[sIdx] = list
+                end
+                pending = pending - 1
+            end)
+        end
+
+        local t0 = os.clock()
+        while pending > 0 and (os.clock() - t0) < 0.85 do
+            task.wait(0.03)
+        end
+
+        local fresh = {}
+        for sIdx, list in pairs(results) do
+            for _, entry in ipairs(list) do
+                if type(entry) == "table" and entry.Id then
+                    entry.Stage = entry.Stage or sIdx
+                    fresh[entry.Id] = entry
+                end
+            end
+        end
+        if next(fresh) ~= nil or next(results) ~= nil then
+            herdEntriesById = fresh
+        end
+        lastStagePollAt = os.clock()
+    end
+
+    local function selectBestTarget()
+        local now = os.clock()
+        local serverNow = workspace:GetServerTimeNow()
+        local laneLimitX = ((Herd_m and tonumber(Herd_m.LeftX)) or 37) - 1.2
+        local modelsById = getHerdViewModelsById()
+
+        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+        local wantedStage = Logic.GetSelectedStageIndex()
+        local curId = currentTarget and currentTarget.Id or nil
+
+        local bestEntry = nil
+        local bestCash = -1
+        local bestTierRank = -1
+        local bestStage = -1
+        local bestStick = -1
+        local bestCenterScore = -math.huge
+
+        for id, entry in pairs(herdEntriesById) do
+            local stg = tonumber(entry.Stage) or 1
+            local stageAllowed = isAuto and (stg <= wantedStage) or (stg == wantedStage)
+            if stageAllowed
+                and not deadHerdIds[id]
+                and (tempSkipUntil[id] or 0) <= now
+                and Logic.PassesAnimalFilter(entry)
+            then
+                local poseNow = nil
+                local poseSoon = nil
+                if Herd_m and Herd_m.pose then
+                    local ok1, cf1 = pcall(Herd_m.pose, entry, serverNow)
+                    local ok2, cf2 = pcall(Herd_m.pose, entry, serverNow + 0.18)
+                    if ok1 then poseNow = cf1 end
+                    if ok2 then poseSoon = cf2 end
+                end
+
+                if poseNow and poseSoon then
+                    local pos = poseNow.Position
+                    local futPos = poseSoon.Position
+                    local inOpenLane = math.abs(pos.X) <= laneLimitX and math.abs(futPos.X) <= (laneLimitX + 0.8)
+                    if inOpenLane then
+                        local inRange = true
+                        if ScopeReach_m and ScopeReach_m.canShoot then
+                            local rOk1, r1 = pcall(ScopeReach_m.canShoot, player, pos.Z + 0.35)
+                            local rOk2, r2 = pcall(ScopeReach_m.canShoot, player, futPos.Z + 0.35)
+                            if rOk1 and rOk2 then
+                                inRange = r1 and r2
+                            elseif rOk1 then
+                                inRange = r1
+                            end
+                        end
+
+                        if inRange then
+                            local liveModel = modelsById[id]
+                            local cash, tierRank = Logic.GetAnimalValue(entry, liveModel)
+                            local stick = (id == curId) and 1 or 0
+                            local centerScore = -math.abs(pos.X)
+
+                            local isBetter = false
+                            if cash ~= bestCash then
+                                isBetter = cash > bestCash
+                            elseif tierRank ~= bestTierRank then
+                                isBetter = tierRank > bestTierRank
+                            elseif stg ~= bestStage then
+                                isBetter = stg > bestStage
+                            elseif stick ~= bestStick then
+                                isBetter = stick > bestStick
+                            else
+                                isBetter = centerScore > bestCenterScore
+                            end
+
+                            if isBetter then
+                                bestEntry       = entry
+                                bestCash        = cash
+                                bestTierRank    = tierRank
+                                bestStage       = stg
+                                bestStick       = stick
+                                bestCenterScore = centerScore
+                            end
+                        end
+                    end
+                else
+                    deadHerdIds[id] = now
+                end
+            end
+        end
+
+        return bestEntry
+    end
+
+    RunService:BindToRenderStep(AUTO_AIM_STEP_NAME, Enum.RenderPriority.Camera.Value + 2, function(dt)
+        if _G._MiracleHubSession ~= SESSION then
+            pcall(function() RunService:UnbindFromRenderStep(AUTO_AIM_STEP_NAME) end)
+            return
+        end
+        if not States.autoSnipe or not currentTarget then
+            isAimLocked = false
+            return
+        end
+        if not (Scope_m and Scope_m.isActive and Scope_m.isActive()) then
+            isAimLocked = false
+            return
+        end
+        if Scope_m.inScene and Scope_m.inScene() then
+            isAimLocked = false
+            return
+        end
+        if ShotCutscene_m and ShotCutscene_m.isPlaying and ShotCutscene_m.isPlaying() then
+            isAimLocked = false
+            return
+        end
+
+        local cam = workspace.CurrentCamera
+        if not cam then
+            isAimLocked = false
+            return
+        end
+
+        local liveModel = nil
+        local hv = workspace:FindFirstChild("HerdView")
+        if hv then
+            for _, m in ipairs(hv:GetChildren()) do
+                if m:IsA("Model") and m:GetAttribute("HerdId") == currentTarget.Id then
+                    liveModel = m
+                    break
+                end
+            end
+        end
+
+        local aimPos = computeEntryAimPosition(currentTarget, liveModel, workspace:GetServerTimeNow())
+        if not aimPos then
+            isAimLocked = false
+            return
+        end
+        currentAimPos = aimPos
+
+        local camPos = cam.CFrame.Position
+        local delta = aimPos - camPos
+        if delta.Magnitude < 1 or delta.Z <= 2.5 then
+            isAimLocked = false
+            return
+        end
+
+        local desiredDir = delta.Unit
+        if not currentAimDir then
+            currentAimDir = cam.CFrame.LookVector
+        end
+
+        local alpha = 1 - math.exp(-22 * math.clamp(dt, 0.001, 0.1))
+        local blended = currentAimDir:Lerp(desiredDir, alpha)
+        currentAimDir = blended.Magnitude > 0.001 and blended.Unit or desiredDir
+
+        local dot = currentAimDir:Dot(desiredDir)
+        if dot >= 0.9993 then
+            currentAimDir = desiredDir
+            isAimLocked = true
+        else
+            isAimLocked = false
+        end
+
+        local st = getScopeInternalState()
+        if st then
+            local rawYaw = math.atan2(-currentAimDir.X, -currentAimDir.Z)
+            local diffYaw = ((rawYaw - st.centerYaw + math.pi) % (2 * math.pi)) - math.pi
+            st.yaw = st.centerYaw + math.clamp(diffYaw, -math.rad(89), math.rad(89))
+            st.pitch = math.clamp(math.asin(math.clamp(currentAimDir.Y, -0.98, 0.98)), -1.52, 1.52)
+            st.lagYaw = 0
+            st.lagPitch = 0
+        end
+
+        cam.CFrame = CFrame.lookAt(camPos, camPos + currentAimDir * 100)
+    end)
+
+    local killConn, refusedConn, spawnConn
+
+    if HerdSpawn then
+        spawnConn = HerdSpawn.OnClientEvent:Connect(function(entry)
+            if _G._MiracleHubSession ~= SESSION then
+                if spawnConn then spawnConn:Disconnect() end
+                return
+            end
+            if type(entry) == "table" and entry.Id then
+                herdEntriesById[entry.Id] = entry
+            end
+        end)
+    end
 
     if HerdKill then
-        killConn = HerdKill.OnClientEvent:Connect(function(herdId, shooterId, _animalName, size, mutation)
+        killConn = HerdKill.OnClientEvent:Connect(function(herdId, shooterId, _animalName, size, mutation, mystery)
             if _G._MiracleHubSession ~= SESSION then
                 if killConn then killConn:Disconnect() end
                 return
             end
             if herdId then
-                skippedHerdIds[herdId] = true
+                deadHerdIds[herdId] = os.clock()
+                herdEntriesById[herdId] = nil
+                if currentTarget and currentTarget.Id == herdId then
+                    currentTarget = nil
+                    isAimLocked = false
+                end
             end
             if shooterId == player.UserId then
+                local killedStage = (herdId and shotStageByHerdId[herdId]) or Logic.GetSelectedStageIndex()
                 local lockDur = States.snipeDelay or 4.1
                 if Herd_m and Herd_m.killLockFor then
-                    local ok, res = pcall(Herd_m.killLockFor, false, Logic.GetSelectedStageIndex(), false, size or 1, mutation)
+                    local ok, res = pcall(Herd_m.killLockFor, false, killedStage, false, size or 1, mutation, mystery == true)
                     if ok and type(res) == "number" then
-                        lockDur = math.max(lockDur, res + 0.3)
+                        lockDur = math.max(lockDur, res + 0.15)
                     end
                 end
                 nextAllowedShotAt = os.clock() + lockDur
@@ -298,19 +778,37 @@ return function(ctx)
                 if refusedConn then refusedConn:Disconnect() end
                 return
             end
+            local now = os.clock()
             if reason == "Wait" then
-                nextAllowedShotAt = math.max(nextAllowedShotAt, os.clock() + 1.0)
+                nextAllowedShotAt = math.max(nextAllowedShotAt, now + 0.45)
             elseif reason == "Gone" or reason == "Yours" or reason == "Tutorial" then
-                if herdId then skippedHerdIds[herdId] = true end
-                nextAllowedShotAt = os.clock() + 0.35
+                if herdId then
+                    deadHerdIds[herdId] = now
+                    herdEntriesById[herdId] = nil
+                    if currentTarget and currentTarget.Id == herdId then
+                        currentTarget = nil
+                        isAimLocked = false
+                    end
+                end
+                nextAllowedShotAt = math.max(nextAllowedShotAt, now + 0.2)
             elseif reason == "Line" then
                 if States.autoStandScopeLine then
                     Logic.TeleportToScopeLine()
                 end
-                nextAllowedShotAt = os.clock() + 0.5
+                nextAllowedShotAt = math.max(nextAllowedShotAt, now + 0.45)
             elseif reason == "Far" then
-                if herdId then skippedHerdIds[herdId] = true end
-                nextAllowedShotAt = os.clock() + 0.35
+                if herdId then
+                    tempSkipUntil[herdId] = now + 2.0
+                    if currentTarget and currentTarget.Id == herdId then
+                        currentTarget = nil
+                        isAimLocked = false
+                    end
+                end
+                nextAllowedShotAt = math.max(nextAllowedShotAt, now + 0.25)
+            elseif reason == "Loading" then
+                nextAllowedShotAt = math.max(nextAllowedShotAt, now + 0.5)
+            elseif reason == "Event" then
+                nextAllowedShotAt = math.max(nextAllowedShotAt, now + 1.5)
             end
         end)
     end
@@ -318,72 +816,97 @@ return function(ctx)
     task.spawn(function()
         while _G._MiracleHubSession == SESSION do
             if States.autoSnipe and HerdList and HerdShoot then
-                local now = os.clock()
-                if now < nextAllowedShotAt then
-                    task.wait(math.min(nextAllowedShotAt - now, 0.25))
-                else
-                    pcall(function()
-                        if player:GetAttribute("AfkTraining") == true and AfkLeave then
-                            AfkLeave:FireServer()
-                            task.wait(0.45)
+                wasAutoSniping = true
+                pcall(function()
+                    local now = os.clock()
+                    if now - lastPruneAt > 30 then
+                        lastPruneAt = now
+                        for id, ts in pairs(deadHerdIds) do
+                            if now - ts > 60 then deadHerdIds[id] = nil end
                         end
-                        Logic.EnsureGunEquipped()
-                        if States.autoStandScopeLine and player:GetAttribute("OnScopeLine") ~= true then
-                            Logic.TeleportToScopeLine()
-                            task.wait(0.35)
+                        for id, untilTs in pairs(tempSkipUntil) do
+                            if now > untilTs then tempSkipUntil[id] = nil end
+                        end
+                        shotStageByHerdId = {}
+                    end
+
+                    if not ensureReadyAndScoped() then
+                        task.wait(0.25)
+                        return
+                    end
+
+                    if lastSnipeStageSetting ~= States.snipeStage then
+                        lastSnipeStageSetting = States.snipeStage
+                        lastStagePollAt = 0
+                    end
+
+                    if (os.clock() - lastStagePollAt) >= 0.6 or next(herdEntriesById) == nil then
+                        pollReachableStages()
+                    end
+
+                    local best = selectBestTarget()
+                    if best then
+                        if not currentTarget or currentTarget.Id ~= best.Id then
+                            currentTarget = best
+                            isAimLocked = false
+                            targetAcquiredAt = os.clock()
                         end
 
-                        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
-                        local startStage = Logic.GetSelectedStageIndex()
-                        local endStage = isAuto and 1 or startStage
-                        local target, targetStage = nil, startStage
+                        local aimPos = computeEntryAimPosition(best, nil, workspace:GetServerTimeNow())
+                        if aimPos then
+                            updateScopeZoomForZ(aimPos.Z)
+                        end
 
-                        for sIdx = startStage, endStage, -1 do
-                            local ok, list = pcall(HerdList.InvokeServer, HerdList, sIdx)
-                            if ok and type(list) == "table" then
-                                for _, animal in ipairs(list) do
-                                    if not skippedHerdIds[animal.Id] and Logic.PassesAnimalFilter(animal) then
-                                        local z = animal.Z or Data.STAGES[sIdx].startZ
-                                        local inRange = true
-                                        if ScopeReach_m and ScopeReach_m.canShoot then
-                                            local rOk, rRes = pcall(ScopeReach_m.canShoot, player, z)
-                                            if rOk then inRange = rRes end
-                                        end
-                                        if inRange then
-                                            target = animal
-                                            targetStage = sIdx
-                                            break
-                                        end
-                                    end
+                        local readyToFire = os.clock() >= nextAllowedShotAt
+                        local aimReady = isAimLocked or ((os.clock() - targetAcquiredAt) >= 0.75)
+                        if readyToFire and aimReady then
+                            local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
+                            local useLucky = false
+                            if LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn then
+                                local okL, resL = pcall(LuckySnipeSwitch_m.isOn)
+                                if okL and type(resL) == "boolean" then
+                                    useLucky = resL
                                 end
                             end
-                            if target then break end
-                        end
 
-                        if target then
-                            local z = target.Z or Data.STAGES[targetStage].startZ
-                            if ScopeUse then
-                                local zoom = (ScopeReach_m and ScopeReach_m.zoomOf and ScopeReach_m.zoomOf(player))
-                                    or player:GetAttribute("ScopeZoom")
-                                    or 10
-                                pcall(function() ScopeUse:FireServer(zoom) end)
-                            end
+                            shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
                             if ShotFx then
-                                pcall(function() ShotFx:FireServer(Vector3.new(0, target.Y or 0, z)) end)
+                                pcall(function() ShotFx:FireServer(firePos) end)
                             end
-                            nextAllowedShotAt = os.clock() + math.max(States.snipeDelay or 4.1, 0.4)
-                            pcall(function() HerdShoot:FireServer(target.Id) end)
-                        else
-                            nextAllowedShotAt = os.clock() + 0.5
+                            nextAllowedShotAt = os.clock() + 0.85
+                            pcall(function() HerdShoot:FireServer(best.Id, useLucky) end)
                         end
-                    end)
-                end
+                    else
+                        currentTarget = nil
+                        isAimLocked = false
+                        local stInfo = Data.STAGES[Logic.GetSelectedStageIndex()]
+                        if stInfo then
+                            updateScopeZoomForZ((stInfo.startZ + stInfo.endZ) * 0.5)
+                        end
+                    end
+                end)
+                task.wait(0.08)
             else
-                task.wait(0.3)
+                if wasAutoSniping then
+                    wasAutoSniping = false
+                    currentTarget = nil
+                    currentAimPos = nil
+                    currentAimDir = nil
+                    isAimLocked = false
+                    if Scope_m and Scope_m.setZoomDrag then
+                        pcall(Scope_m.setZoomDrag, nil)
+                    end
+                end
+                task.wait(0.25)
             end
+        end
+        pcall(function() RunService:UnbindFromRenderStep(AUTO_AIM_STEP_NAME) end)
+        if Scope_m and Scope_m.setZoomDrag then
+            pcall(Scope_m.setZoomDrag, nil)
         end
         if killConn then killConn:Disconnect() end
         if refusedConn then refusedConn:Disconnect() end
+        if spawnConn then spawnConn:Disconnect() end
     end)
 
     -- 2. Auto Sell All Loop
