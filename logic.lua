@@ -32,6 +32,7 @@ return function(ctx)
     local ScopeReach_m  = safeRequire(SharedFolder and SharedFolder:FindFirstChild("ScopeReach"))
     local Herd_m        = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Herd"))
     local Eggs_m        = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Eggs"))
+    local Creatures_m   = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Creatures"))
     local Farm_m        = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Farm"))
     local AnimalIndex_m = safeRequire(SharedFolder and SharedFolder:FindFirstChild("AnimalIndex"))
     local WorldEvent_m  = safeRequire(SharedFolder and SharedFolder:FindFirstChild("WorldEvent"))
@@ -48,6 +49,7 @@ return function(ctx)
     end
 
     local HerdList         = getRemote("HerdList")
+    local HerdWatch        = getRemote("HerdWatch")
     local HerdSpawn        = getRemote("HerdSpawn")
     local HerdShoot        = getRemote("HerdShoot")
     local HerdKill         = getRemote("HerdKill")
@@ -208,18 +210,60 @@ return function(ctx)
 
     local function hasAnySelected(tbl)
         if type(tbl) ~= "table" then return false end
-        for _, v in pairs(tbl) do
-            if v then return true end
+        for k, v in pairs(tbl) do
+            if type(k) == "number" then
+                if type(v) == "string" and v ~= "" then return true end
+            elseif v then
+                return true
+            end
         end
         return false
     end
 
+    local function buildSelectedSet(tbl)
+        local set = {}
+        local list = {}
+        if type(tbl) ~= "table" then return set, list end
+        for k, v in pairs(tbl) do
+            if type(k) == "number" then
+                if type(v) == "string" and v ~= "" and not set[v] then
+                    set[v] = true
+                    table.insert(list, v)
+                end
+            elseif v and type(k) == "string" and k ~= "" and not set[k] then
+                set[k] = true
+                table.insert(list, k)
+            end
+        end
+        return set, list
+    end
+
+    local function resolveAnimalTier(animal)
+        if type(animal) ~= "table" then return nil end
+        if Eggs_m and Eggs_m.info and animal.Name then
+            local ok, info = pcall(Eggs_m.info, animal.Name)
+            if ok and type(info) == "table" and type(info.tier) == "string" and info.tier ~= "" then
+                return info.tier
+            end
+        end
+        if animal.Mystery == true or animal.Name == "Mystery" then
+            return "Mystery"
+        end
+        if Eggs_m and Eggs_m.tierOf and animal.Name then
+            local ok, t = pcall(Eggs_m.tierOf, animal.Name)
+            if ok and type(t) == "string" and t ~= "" then
+                return t
+            end
+        end
+        return nil
+    end
+
     function Logic.PassesAnimalFilter(animal)
         if type(animal) ~= "table" or not animal.Id then return false end
-        if hasAnySelected(States.selectedTiers) then
-            local info = Eggs_m and Eggs_m.info and Eggs_m.info(animal.Name)
-            local tier = info and info.tier
-            if not tier or not States.selectedTiers[tier] then
+        local selectedSet = buildSelectedSet(States.selectedTiers)
+        if next(selectedSet) ~= nil then
+            local tier = resolveAnimalTier(animal)
+            if not tier or not selectedSet[tier] then
                 return false
             end
         end
@@ -236,18 +280,7 @@ return function(ctx)
             end
         end
 
-        local tier = nil
-        if Eggs_m and Eggs_m.tierOf then
-            local ok, res = pcall(Eggs_m.tierOf, animal.Name)
-            if ok and type(res) == "string" then
-                tier = res
-            end
-        elseif Eggs_m and Eggs_m.info then
-            local ok, info = pcall(Eggs_m.info, animal.Name)
-            if ok and type(info) == "table" then
-                tier = info.tier
-            end
-        end
+        local tier = resolveAnimalTier(animal)
 
         local stageIdx = tonumber(animal.Stage) or 1
         if cash <= 0 and (animal.Name == "Mystery" or tier == "Mystery") then
@@ -933,20 +966,118 @@ return function(ctx)
         return States.autoSnipe == true
     end
 
+    local cachedTierStages = nil
+    local function getTierStagesMap()
+        if cachedTierStages then return cachedTierStages end
+        local map = {}
+        if Creatures_m and Creatures_m.index and Eggs_m and Eggs_m.stageOf then
+            local ok, list = pcall(Creatures_m.index)
+            if ok and type(list) == "table" then
+                for _, c in ipairs(list) do
+                    if type(c) == "table" and c.tier and c.name then
+                        local okS, stg = pcall(Eggs_m.stageOf, c.name)
+                        if okS and type(stg) == "number" and stg >= 1 then
+                            map[c.tier] = map[c.tier] or {}
+                            map[c.tier][stg] = true
+                        end
+                    end
+                end
+            end
+        end
+        cachedTierStages = map
+        return map
+    end
+
+    local function getCandidateStagesForFilter(maxStage)
+        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+        if not isAuto then
+            return { maxStage }
+        end
+
+        local selectedSet, activeList = buildSelectedSet(States.selectedTiers)
+        local candidates = {}
+        if #activeList > 0 then
+            local tierMap = getTierStagesMap()
+            local stageSet = {}
+            for _, tierName in ipairs(activeList) do
+                if tierName == "Mystery" then
+                    for s = 1, maxStage do stageSet[s] = true end
+                elseif tierMap[tierName] then
+                    for s in pairs(tierMap[tierName]) do
+                        if s <= maxStage then
+                            stageSet[s] = true
+                        end
+                    end
+                end
+            end
+            for s = maxStage, 1, -1 do
+                if stageSet[s] then
+                    table.insert(candidates, s)
+                end
+            end
+        end
+
+        if #candidates == 0 then
+            for s = maxStage, 1, -1 do
+                table.insert(candidates, s)
+            end
+        end
+        return candidates
+    end
+
+    local lastWatchFireAt = 0
+    local watchOffset     = 0
+    local lastFilterSig   = ""
+
+    local function ensureFilteredStagesWatched(candidates, forceRotate)
+        if not HerdWatch or #candidates == 0 then return nil end
+        local maxDraw = (Herd_m and tonumber(Herd_m.MaxStagesDrawn)) or 6
+        local now = os.clock()
+        if not forceRotate and (now - lastWatchFireAt) < 1.2 then
+            return nil
+        end
+        if forceRotate and #candidates > maxDraw then
+            watchOffset = (watchOffset + maxDraw) % #candidates
+        elseif #candidates <= maxDraw then
+            watchOffset = 0
+        end
+
+        local batch = {}
+        for i = 1, math.min(#candidates, maxDraw) do
+            local idx = ((watchOffset + i - 1) % #candidates) + 1
+            table.insert(batch, candidates[idx])
+        end
+        lastWatchFireAt = now
+        pcall(function() HerdWatch:FireServer(batch) end)
+        return batch[1]
+    end
+
     local function pollReachableStages()
         if not HerdList then return end
-        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
         local maxStage = Logic.GetSelectedStageIndex()
-        local minStage = isAuto and 1 or maxStage
+        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+        local _, activeList = buildSelectedSet(States.selectedTiers)
+        local stagesToPoll = (#activeList > 0 or not isAuto)
+            and getCandidateStagesForFilter(maxStage)
+            or nil
+
+        if not stagesToPoll then
+            stagesToPoll = {}
+            for sIdx = maxStage, 1, -1 do
+                table.insert(stagesToPoll, sIdx)
+            end
+        end
 
         local pending = 0
         local results = {}
-        for sIdx = maxStage, minStage, -1 do
+        local totalCount = 0
+        for _, sIdx in ipairs(stagesToPoll) do
             pending = pending + 1
             task.spawn(function()
                 local ok, list = pcall(HerdList.InvokeServer, HerdList, sIdx)
                 if ok and type(list) == "table" then
                     results[sIdx] = list
+                    totalCount = totalCount + #list
                 end
                 pending = pending - 1
             end)
@@ -970,6 +1101,7 @@ return function(ctx)
             herdEntriesById = fresh
         end
         lastStagePollAt = os.clock()
+        return stagesToPoll, totalCount
     end
 
     local function selectBestTarget()
@@ -1291,6 +1423,16 @@ return function(ctx)
                     if lastSnipeStageSetting ~= States.snipeStage then
                         lastSnipeStageSetting = States.snipeStage
                         lastStagePollAt = 0
+                        watchOffset = 0
+                    end
+
+                    local _, activeTiers = buildSelectedSet(States.selectedTiers)
+                    local filterSig = table.concat(activeTiers, ",") .. "|" .. tostring(States.snipeStage)
+                    if lastFilterSig ~= filterSig then
+                        lastFilterSig = filterSig
+                        lastStagePollAt = 0
+                        lastWatchFireAt = 0
+                        watchOffset = 0
                     end
 
                     if (os.clock() - lastStagePollAt) >= 0.6 or next(herdEntriesById) == nil then
@@ -1397,12 +1539,30 @@ return function(ctx)
                     else
                         currentTarget = nil
                         isAimLocked = false
-                        local stInfo = Data.STAGES[Logic.GetSelectedStageIndex()]
+                        local maxStage = Logic.GetSelectedStageIndex()
+                        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+                        local focusStage = maxStage
+                        if #activeTiers > 0 or not isAuto then
+                            local cands = getCandidateStagesForFilter(maxStage)
+                            local shouldRotate = (lastWatchFireAt > 0) and ((os.clock() - lastWatchFireAt) >= 1.5)
+                            local watchedPrimary = ensureFilteredStagesWatched(cands, shouldRotate)
+                            if watchedPrimary then
+                                focusStage = watchedPrimary
+                                lastStagePollAt = 0
+                            elseif cands[1] then
+                                focusStage = cands[1]
+                            end
+                        end
+
+                        local stInfo = Data.STAGES[focusStage]
                         if stInfo then
                             updateScopeZoomForZ((stInfo.startZ + stInfo.endZ) * 0.5)
                         end
+                        local scanMsg = #activeTiers > 0
+                            and ("Scanning [" .. table.concat(activeTiers, ", ") .. "]...")
+                            or "Scanning reachable lanes..."
                         updateSnipeHud(
-                            "Scanning reachable lanes...",
+                            scanMsg,
                             Colors.TextSecondary,
                             (remCooldown > 0.05 and string.format("Cooldown %.1fs • ", remCooldown) or "") .. caughtSummary,
                             remCooldown > 0.05 and Colors.Gold or Colors.Electric
