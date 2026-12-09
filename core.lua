@@ -47,6 +47,8 @@ return function(ctx)
 
     local existingGui = playerGui:FindFirstChild("MiracleHub")
     if existingGui then existingGui:Destroy() end
+    local existingSnipeHud = playerGui:FindFirstChild("MiracleHubSnipeHud")
+    if existingSnipeHud then existingSnipeHud:Destroy() end
 
     -- ====================== COLORS (NEO DEFAULT) ======================
     ctx.Colors = {
@@ -157,6 +159,11 @@ return function(ctx)
         { index = 18, name = "Alien Planet", startZ = 1660, endZ = 1756 },
     }
 
+    Data.SNIPE_MODES = {
+        "Fast (Stay in Scope)",
+        "Cinematic (Full Animation)",
+    }
+
     Data.STAGE_OPTIONS = { "Auto (Max Reach)" }
     for _, st in ipairs(Data.STAGES) do
         table.insert(Data.STAGE_OPTIONS, st.index .. " - " .. st.name)
@@ -210,6 +217,7 @@ return function(ctx)
     ctx.States = {
         -- Snipe Automation
         autoSnipe          = false,
+        snipeMode          = "Fast (Stay in Scope)",
         autoStandScopeLine = true,
         snipeStage         = "Auto (Max Reach)",
         snipeDelay         = 4.1,

@@ -313,17 +313,82 @@ return function(ctx)
     end
 
     -- ====================== AUTOMATION LOOPS ======================
-    -- 1. Auto Snipe Loop (Auto Scope + Value-Sorted Auto Aim + HerdShoot boolean fix)
+    -- 1. Auto Snipe Loop (Dual Mode: Fast Scope / Cinematic + Live HUD Pill + Easy Stop)
     local AUTO_AIM_STEP_NAME = "MiracleHubAutoAim"
     pcall(function() RunService:UnbindFromRenderStep(AUTO_AIM_STEP_NAME) end)
 
-    local nextAllowedShotAt = 0
-    local deadHerdIds       = {}
-    local tempSkipUntil     = {}
-    local shotStageByHerdId = {}
-    local herdEntriesById   = {}
-    local lastStagePollAt   = 0
-    local lastPruneAt       = os.clock()
+    local TweenService = ctx.TweenService
+    local playerGui    = ctx.playerGui
+
+    -- Keep MiracleHub GUI visible during Scope & ShotCutscene (UiState checks UiRole == "Always")
+    local function ensureMiracleGuiAlwaysVisible()
+        local mhGui = playerGui and playerGui:FindFirstChild("MiracleHub")
+        if mhGui and mhGui:GetAttribute("UiRole") ~= "Always" then
+            mhGui:SetAttribute("UiRole", "Always")
+            if not mhGui.Enabled then
+                mhGui.Enabled = true
+            end
+        end
+    end
+    ensureMiracleGuiAlwaysVisible()
+
+    local function formatCompactCash(n)
+        n = tonumber(n) or 0
+        local absN = math.abs(n)
+        if absN >= 1e18 then return string.format("%.2fQi", n / 1e18)
+        elseif absN >= 1e15 then return string.format("%.2fQa", n / 1e15)
+        elseif absN >= 1e12 then return string.format("%.2fT", n / 1e12)
+        elseif absN >= 1e9  then return string.format("%.2fB", n / 1e9)
+        elseif absN >= 1e6  then return string.format("%.1fM", n / 1e6)
+        elseif absN >= 1e3  then return string.format("%.1fK", n / 1e3)
+        end
+        return tostring(math.floor(n + 0.5))
+    end
+
+    local function isCinematicSnipeMode()
+        return tostring(States.snipeMode or ""):find("Cinematic", 1, true) ~= nil
+    end
+
+    local function getAnimalDisplayMeta(animalName)
+        local shown = tostring(animalName or "Unknown")
+        local tier  = "Common"
+        if Eggs_m then
+            if Eggs_m.shown then
+                local okS, s = pcall(Eggs_m.shown, animalName)
+                if okS and type(s) == "string" and #s > 0 then shown = s end
+            end
+            if Eggs_m.tierOf then
+                local okT, t = pcall(Eggs_m.tierOf, animalName)
+                if okT and type(t) == "string" and #t > 0 then tier = t end
+            elseif Eggs_m.info then
+                local okI, inf = pcall(Eggs_m.info, animalName)
+                if okI and type(inf) == "table" and inf.tier then tier = inf.tier end
+            end
+        end
+        local color = Colors.Accent
+        if tier == "Mythic" or tier == "Secret" or tier == "Cosmic" or tier == "Eternal" or tier == "Infinite" then
+            color = Colors.Rainbow
+        elseif tier == "Legendary" or tier == "Divine" or tier == "Ancient" then
+            color = Colors.Gold
+        elseif tier == "Epic" or tier == "Ethereal" then
+            color = Colors.BadgeLegend
+        elseif tier == "Rare" then
+            color = Colors.Electric
+        elseif tier == "Event" or tier == "Mystery" or tier == "Scaled" then
+            color = Colors.Frozen
+        elseif tier == "Uncommon" then
+            color = Colors.Success
+        end
+        return shown, tier, color
+    end
+
+    local nextAllowedShotAt      = 0
+    local deadHerdIds            = {}
+    local tempSkipUntil          = {}
+    local shotStageByHerdId      = {}
+    local herdEntriesById        = {}
+    local lastStagePollAt        = 0
+    local lastPruneAt            = os.clock()
 
     local currentTarget          = nil
     local currentAimPos          = nil
@@ -332,6 +397,237 @@ return function(ctx)
     local targetAcquiredAt       = 0
     local wasAutoSniping         = false
     local lastSnipeStageSetting  = nil
+    local scopeEnteredInSession  = false
+    local lastCinematicFireAt    = 0
+    local pressLineSeenAt        = nil
+    local sessionCatchCount      = 0
+    local sessionCatchCash       = 0
+    local lastCaughtText         = "-"
+
+    -- ====================== LIVE SNIPE STATUS HUD PILL ======================
+    local oldSnipeHud = playerGui:FindFirstChild("MiracleHubSnipeHud")
+    if oldSnipeHud then oldSnipeHud:Destroy() end
+
+    local snipeHudGui = Instance.new("ScreenGui")
+    snipeHudGui.Name = "MiracleHubSnipeHud"
+    snipeHudGui.ResetOnSpawn = false
+    snipeHudGui.IgnoreGuiInset = true
+    snipeHudGui.DisplayOrder = 999998
+    snipeHudGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    snipeHudGui:SetAttribute("UiRole", "Always")
+    snipeHudGui.Enabled = true
+    snipeHudGui.Parent = playerGui
+
+    local pillFrame = Instance.new("Frame")
+    pillFrame.Name = "StatusPill"
+    pillFrame.Visible = false
+    pillFrame.AnchorPoint = Vector2.new(0.5, 1)
+    pillFrame.Position = UDim2.new(0.5, 0, 1, -14)
+    pillFrame.Size = UDim2.fromOffset(ctx.isMobile and 370 or 430, 50)
+    pillFrame.BackgroundColor3 = Colors.BackgroundLight
+    pillFrame.BackgroundTransparency = 0.08
+    pillFrame.BorderSizePixel = 0
+    pillFrame.Parent = snipeHudGui
+
+    local pillCorner = Instance.new("UICorner")
+    pillCorner.CornerRadius = UDim.new(0, 12)
+    pillCorner.Parent = pillFrame
+
+    local pillStroke = Instance.new("UIStroke")
+    pillStroke.Color = Colors.BorderLight
+    pillStroke.Thickness = 1.2
+    pillStroke.Transparency = 0.2
+    pillStroke.Parent = pillFrame
+
+    local statusDot = Instance.new("Frame")
+    statusDot.Name = "Dot"
+    statusDot.AnchorPoint = Vector2.new(0, 0.5)
+    statusDot.Position = UDim2.new(0, 14, 0.5, 0)
+    statusDot.Size = UDim2.fromOffset(10, 10)
+    statusDot.BackgroundColor3 = Colors.Success
+    statusDot.BorderSizePixel = 0
+    statusDot.Parent = pillFrame
+
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(1, 0)
+    dotCorner.Parent = statusDot
+
+    local targetLabel = Instance.new("TextLabel")
+    targetLabel.Name = "TargetLabel"
+    targetLabel.BackgroundTransparency = 1
+    targetLabel.Position = UDim2.fromOffset(32, 6)
+    targetLabel.Size = UDim2.new(1, -124, 0, 20)
+    targetLabel.Font = Enum.Font.GothamBold
+    targetLabel.TextSize = ctx.isMobile and 12 or 13
+    targetLabel.TextColor3 = Colors.TextPrimary
+    targetLabel.TextXAlignment = Enum.TextXAlignment.Left
+    targetLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    targetLabel.Text = "Auto Snipe • Initializing..."
+    targetLabel.Parent = pillFrame
+
+    local subStatusLabel = Instance.new("TextLabel")
+    subStatusLabel.Name = "SubStatusLabel"
+    subStatusLabel.BackgroundTransparency = 1
+    subStatusLabel.Position = UDim2.fromOffset(32, 26)
+    subStatusLabel.Size = UDim2.new(1, -124, 0, 18)
+    subStatusLabel.Font = Enum.Font.GothamMedium
+    subStatusLabel.TextSize = ctx.isMobile and 11 or 12
+    subStatusLabel.TextColor3 = Colors.TextSecondary
+    subStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    subStatusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    subStatusLabel.Text = "Ready • Caught: +0"
+    subStatusLabel.Parent = pillFrame
+
+    local stopBtn = Instance.new("TextButton")
+    stopBtn.Name = "StopButton"
+    stopBtn.AnchorPoint = Vector2.new(1, 0.5)
+    stopBtn.Position = UDim2.new(1, -10, 0.5, 0)
+    stopBtn.Size = UDim2.fromOffset(76, 32)
+    stopBtn.BackgroundColor3 = Colors.Error
+    stopBtn.BorderSizePixel = 0
+    stopBtn.AutoButtonColor = true
+    stopBtn.Font = Enum.Font.GothamBold
+    stopBtn.TextSize = 12
+    stopBtn.TextColor3 = Colors.TextPrimary
+    stopBtn.Text = ctx.isMobile and "STOP" or "STOP [X]"
+    stopBtn.Parent = pillFrame
+
+    local stopBtnCorner = Instance.new("UICorner")
+    stopBtnCorner.CornerRadius = UDim.new(0, 8)
+    stopBtnCorner.Parent = stopBtn
+
+    local function updateSnipeHud(topText, topColor, bottomText, dotColor)
+        if not (snipeHudGui.Parent and pillFrame.Parent) then return end
+        if not States.autoSnipe then
+            pillFrame.Visible = false
+            return
+        end
+        pillFrame.Visible = true
+        if topText then targetLabel.Text = topText end
+        if topColor then targetLabel.TextColor3 = topColor end
+        if bottomText then subStatusLabel.Text = bottomText end
+        if dotColor then statusDot.BackgroundColor3 = dotColor end
+    end
+
+    local function pulseHuntHitMarker(isHit)
+        local huntGui = playerGui and playerGui:FindFirstChild("Hunt")
+        local hm = huntGui and huntGui:FindFirstChild("HitMarker")
+        if not (hm and TweenService) then return end
+        local col = isHit and Color3.new(1, 1, 1) or Color3.fromRGB(255, 70, 70)
+        for _, child in ipairs(hm:GetChildren()) do
+            if child:IsA("Frame") then
+                child.BackgroundColor3 = col
+                child.BackgroundTransparency = 0
+                local st = child:FindFirstChildOfClass("UIStroke")
+                if st then st.Transparency = 0 end
+                local ti = TweenInfo.new(isHit and 0.3 or 0.45)
+                TweenService:Create(child, ti, { BackgroundTransparency = 1 }):Play()
+                if st then
+                    TweenService:Create(st, ti, { Transparency = 1 }):Play()
+                end
+            end
+        end
+        hm.Size = UDim2.fromOffset(isHit and 58 or 62, isHit and 58 or 62)
+        hm.Rotation = 0
+        TweenService:Create(hm, TweenInfo.new(0.25, Enum.EasingStyle.Back), {
+            Size = UDim2.fromOffset(44, 44),
+            Rotation = 0,
+        }):Play()
+    end
+
+    function Logic.OnAutoSnipeStopped(exitScopeToo)
+        wasAutoSniping = false
+        scopeEnteredInSession = false
+        currentTarget = nil
+        currentAimPos = nil
+        currentAimDir = nil
+        isAimLocked = false
+        pressLineSeenAt = nil
+        if pillFrame and pillFrame.Parent then
+            pillFrame.Visible = false
+        end
+        if Scope_m and Scope_m.setZoomDrag then
+            pcall(Scope_m.setZoomDrag, nil)
+        end
+        if exitScopeToo and Scope_m and Scope_m.isActive and Scope_m.exit then
+            local okA, act = pcall(Scope_m.isActive)
+            if okA and act then
+                pcall(Scope_m.exit)
+            end
+        end
+        if pillFrame and pillFrame.Parent then
+            pillFrame.Visible = false
+        end
+    end
+
+    function Logic.StopAutoSnipe(reason, exitScopeToo)
+        if not States.autoSnipe then return end
+        States.autoSnipe = false
+        if ctx._setAutoSnipeVisual then
+            pcall(ctx._setAutoSnipeVisual, false)
+        end
+        Logic.OnAutoSnipeStopped(exitScopeToo ~= false)
+        if reason then
+            Notify("Auto Snipe", reason, Colors.Warning, 3)
+        end
+    end
+
+    stopBtn.Activated:Connect(function()
+        if _G._MiracleHubSession ~= SESSION then return end
+        Logic.StopAutoSnipe("Auto Snipe stopped.", true)
+    end)
+
+    local snipeKeyConn = UserInputService.InputBegan:Connect(function(input, _processed)
+        if _G._MiracleHubSession ~= SESSION then return end
+        if not States.autoSnipe then return end
+        if UserInputService:GetFocusedTextBox() then return end
+        if input.KeyCode == Enum.KeyCode.X then
+            Logic.StopAutoSnipe("Auto Snipe stopped [X].", true)
+        end
+    end)
+
+    local scopeChangedConn = nil
+    if Scope_m and Scope_m.Changed then
+        scopeChangedConn = Scope_m.Changed:Connect(function(active)
+            if _G._MiracleHubSession ~= SESSION then
+                if scopeChangedConn then scopeChangedConn:Disconnect() end
+                return
+            end
+            if not States.autoSnipe then return end
+            if active then
+                scopeEnteredInSession = true
+                return
+            end
+            if not scopeEnteredInSession then return end
+
+            local inCutscene = false
+            if ShotCutscene_m and ShotCutscene_m.isPlaying then
+                local okC, pl = pcall(ShotCutscene_m.isPlaying)
+                if okC and pl then inCutscene = true end
+            end
+            if (os.clock() - lastCinematicFireAt) < 2.4 then
+                inCutscene = true
+            end
+
+            local inEvent = false
+            if WorldEvent_m and WorldEvent_m.active then
+                local okE, ev = pcall(WorldEvent_m.active)
+                if okE and ev then inEvent = true end
+            end
+
+            local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+            local dead = (not hum) or (hum.Health <= 0)
+
+            if not inCutscene and not inEvent and not dead then
+                task.defer(function()
+                    local stillCutscene = ShotCutscene_m and ShotCutscene_m.isPlaying and ShotCutscene_m.isPlaying()
+                    if States.autoSnipe and not stillCutscene then
+                        Logic.StopAutoSnipe("Exited scope — Auto Snipe turned OFF.", false)
+                    end
+                end)
+            end
+        end)
+    end
 
     local _getupvalue = (debug and debug.getupvalue) or getupvalue
 
@@ -412,10 +708,93 @@ return function(ctx)
         pcall(Scope_m.setZoomDrag, way)
     end
 
+    local herdRayParams = RaycastParams.new()
+    herdRayParams.FilterType = Enum.RaycastFilterType.Include
+
+    local function isCameraRayHittingModel(targetModel)
+        local cam = workspace.CurrentCamera
+        local hv = workspace:FindFirstChild("HerdView")
+        if not (cam and hv and targetModel and targetModel.Parent) then
+            return false
+        end
+        herdRayParams.FilterDescendantsInstances = { hv }
+        local origin = cam.CFrame.Position
+        local dir = cam.CFrame.LookVector
+        for _ = 1, 4 do
+            local res = workspace:Raycast(origin, dir * 4000, herdRayParams)
+            if not res then break end
+            local hitModel = res.Instance:FindFirstAncestorWhichIsA("Model")
+            if hitModel == targetModel then
+                return true
+            end
+            origin = res.Position + dir * 0.08
+        end
+        return false
+    end
+
+    local function triggerNativeHuntFire()
+        local huntGui = playerGui and playerGui:FindFirstChild("Hunt")
+        local fireBtn = huntGui and huntGui:FindFirstChild("Fire")
+        if fireBtn then
+            if type(firesignal) == "function" then
+                local ok = pcall(firesignal, fireBtn.Activated)
+                if ok then return true end
+            end
+            if type(getconnections) == "function" then
+                local ok, conns = pcall(getconnections, fireBtn.Activated)
+                if ok and type(conns) == "table" and #conns > 0 then
+                    for _, c in ipairs(conns) do
+                        pcall(function() c:Fire() end)
+                    end
+                    return true
+                end
+            end
+        end
+        local vimOk, vim = pcall(game.GetService, game, "VirtualInputManager")
+        local cam = workspace.CurrentCamera
+        if vimOk and vim and cam then
+            local vp = cam.ViewportSize
+            local cx, cy = math.floor(vp.X * 0.5), math.floor(vp.Y * 0.5)
+            local ok = pcall(function()
+                vim:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+                task.wait(0.03)
+                vim:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+            end)
+            if ok then return true end
+        end
+        return false
+    end
+
+    local function findCutsceneContinuePrompt()
+        if not playerGui then return nil end
+        for _, sg in ipairs(playerGui:GetChildren()) do
+            if sg:IsA("ScreenGui") and sg.Enabled and sg.Name ~= "MiracleHub" and sg.Name ~= "MiracleHubSnipeHud" then
+                for _, d in ipairs(sg:GetDescendants()) do
+                    if d.Name == "PressLine" and d:IsA("GuiObject") then
+                        for _, lbl in ipairs(d:GetDescendants()) do
+                            if lbl:IsA("TextLabel") and string.find(string.upper(lbl.Text or ""), "CONTINUE", 1, true) then
+                                return d
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
     local function ensureReadyAndScoped()
+        ensureMiracleGuiAlwaysVisible()
+
         if WorldEvent_m and WorldEvent_m.active then
             local okE, active = pcall(WorldEvent_m.active)
             if okE and active then
+                updateSnipeHud(
+                    "World Event Active • Pausing Snipe",
+                    Colors.Warning,
+                    string.format("Caught: +%d ($%s)", sessionCatchCount, formatCompactCash(sessionCatchCash)),
+                    Colors.Warning
+                )
                 return false
             end
         end
@@ -423,9 +802,33 @@ return function(ctx)
         if ShotCutscene_m and ShotCutscene_m.isPlaying then
             local okC, playing = pcall(ShotCutscene_m.isPlaying)
             if okC and playing then
-                if ShotCutscene_m.cancel then pcall(ShotCutscene_m.cancel) end
-                if ScreenFade_m and ScreenFade_m.clear then pcall(ScreenFade_m.clear, 0.1) end
-                task.wait(0.15)
+                if isCinematicSnipeMode() then
+                    updateSnipeHud(
+                        "Cutscene Playing • Last: " .. lastCaughtText,
+                        Colors.Gold,
+                        string.format("Auto-continuing... • Caught: +%d ($%s)", sessionCatchCount, formatCompactCash(sessionCatchCash)),
+                        Colors.Gold
+                    )
+                    local pressLine = findCutsceneContinuePrompt()
+                    if pressLine then
+                        if not pressLineSeenAt then
+                            pressLineSeenAt = os.clock()
+                        elseif (os.clock() - pressLineSeenAt) >= 0.5 then
+                            pressLineSeenAt = nil
+                            pcall(function() pressLine:Destroy() end)
+                        end
+                    else
+                        pressLineSeenAt = nil
+                    end
+                    return false
+                else
+                    pressLineSeenAt = nil
+                    if ShotCutscene_m.cancel then pcall(ShotCutscene_m.cancel) end
+                    if ScreenFade_m and ScreenFade_m.clear then pcall(ScreenFade_m.clear, 0.1) end
+                    task.wait(0.15)
+                end
+            else
+                pressLineSeenAt = nil
             end
         end
 
@@ -451,6 +854,8 @@ return function(ctx)
             end
         end
 
+        if not States.autoSnipe then return false end
+
         if States.autoStandScopeLine and player:GetAttribute("OnScopeLine") ~= true then
             local linePos, lineFacing = Data.LOCATIONS.ScopeLine, Vector3.new(0, 0, 1)
             if ScopeReach_m and ScopeReach_m.lines and ScopeReach_m.lineOf then
@@ -466,14 +871,19 @@ return function(ctx)
 
             local waitStart = os.clock()
             while os.clock() - waitStart < 0.9 do
+                if not States.autoSnipe then return false end
                 if player:GetAttribute("OnScopeLine") == true then break end
                 task.wait(0.08)
             end
         end
 
+        if not States.autoSnipe then return false end
+
         if Scope_m and Scope_m.isActive then
             local okS, active = pcall(Scope_m.isActive)
-            if okS and not active then
+            if okS and active then
+                scopeEnteredInSession = true
+            elseif okS and not active then
                 if Scope_m.inScene then
                     local okSc, inSc = pcall(Scope_m.inScene)
                     if okSc and inSc then
@@ -500,11 +910,14 @@ return function(ctx)
                     end
                 end
                 if Scope_m.enter then
-                    pcall(Scope_m.enter, {
+                    local okEn, entered = pcall(Scope_m.enter, {
                         yaw = math.atan2(-facing.X, -facing.Z),
                         pitch = math.rad(-4),
                         introDelay = 0,
                     })
+                    if okEn and entered then
+                        scopeEnteredInSession = true
+                    end
                     task.wait(0.15)
                 end
             end
@@ -517,7 +930,7 @@ return function(ctx)
             end
         end
 
-        return true
+        return States.autoSnipe == true
     end
 
     local function pollReachableStages()
@@ -570,6 +983,7 @@ return function(ctx)
         local curId = currentTarget and currentTarget.Id or nil
 
         local bestEntry = nil
+        local bestModel = nil
         local bestCash = -1
         local bestTierRank = -1
         local bestStage = -1
@@ -630,6 +1044,7 @@ return function(ctx)
 
                             if isBetter then
                                 bestEntry       = entry
+                                bestModel       = liveModel
                                 bestCash        = cash
                                 bestTierRank    = tierRank
                                 bestStage       = stg
@@ -644,7 +1059,7 @@ return function(ctx)
             end
         end
 
-        return bestEntry
+        return bestEntry, bestCash, bestModel
     end
 
     RunService:BindToRenderStep(AUTO_AIM_STEP_NAME, Enum.RenderPriority.Camera.Value + 2, function(dt)
@@ -745,7 +1160,7 @@ return function(ctx)
     end
 
     if HerdKill then
-        killConn = HerdKill.OnClientEvent:Connect(function(herdId, shooterId, _animalName, size, mutation, mystery)
+        killConn = HerdKill.OnClientEvent:Connect(function(herdId, shooterId, animalName, size, mutation, mystery)
             if _G._MiracleHubSession ~= SESSION then
                 if killConn then killConn:Disconnect() end
                 return
@@ -768,6 +1183,34 @@ return function(ctx)
                     end
                 end
                 nextAllowedShotAt = os.clock() + lockDur
+
+                local cashVal = Logic.GetAnimalValue({
+                    Name  = animalName,
+                    Stage = killedStage,
+                    Scale = size or 1,
+                })
+                local shownName, tierName, tierColor = getAnimalDisplayMeta(animalName)
+                sessionCatchCount = sessionCatchCount + 1
+                sessionCatchCash  = sessionCatchCash + (cashVal or 0)
+                lastCaughtText    = string.format("%s ($%s)", shownName, formatCompactCash(cashVal))
+
+                if States.autoSnipe and not isCinematicSnipeMode() then
+                    pulseHuntHitMarker(true)
+                    local tags = {}
+                    if type(mutation) == "string" and #mutation > 0 then
+                        table.insert(tags, mutation)
+                    end
+                    if type(size) == "number" and size > 1.05 then
+                        table.insert(tags, string.format("%.1fx", size))
+                    end
+                    local tagStr = #tags > 0 and (" • " .. table.concat(tags, " ")) or ""
+                    Notify(
+                        string.format("Caught #%d • %s", sessionCatchCount, tierName),
+                        string.format("%s%s — $%s/s", shownName, tagStr, formatCompactCash(cashVal)),
+                        tierColor,
+                        3
+                    )
+                end
             end
         end)
     end
@@ -779,6 +1222,9 @@ return function(ctx)
                 return
             end
             local now = os.clock()
+            if States.autoSnipe and reason ~= "Wait" then
+                pulseHuntHitMarker(false)
+            end
             if reason == "Wait" then
                 nextAllowedShotAt = math.max(nextAllowedShotAt, now + 0.45)
             elseif reason == "Gone" or reason == "Yours" or reason == "Tutorial" then
@@ -816,7 +1262,14 @@ return function(ctx)
     task.spawn(function()
         while _G._MiracleHubSession == SESSION do
             if States.autoSnipe and HerdList and HerdShoot then
-                wasAutoSniping = true
+                if not wasAutoSniping then
+                    wasAutoSniping = true
+                    scopeEnteredInSession = false
+                    sessionCatchCount = 0
+                    sessionCatchCash = 0
+                    lastCaughtText = "-"
+                    pillFrame.Visible = true
+                end
                 pcall(function()
                     local now = os.clock()
                     if now - lastPruneAt > 30 then
@@ -831,7 +1284,7 @@ return function(ctx)
                     end
 
                     if not ensureReadyAndScoped() then
-                        task.wait(0.25)
+                        task.wait(0.2)
                         return
                     end
 
@@ -843,8 +1296,16 @@ return function(ctx)
                     if (os.clock() - lastStagePollAt) >= 0.6 or next(herdEntriesById) == nil then
                         pollReachableStages()
                     end
+                    if not States.autoSnipe then return end
 
-                    local best = selectBestTarget()
+                    local best, bestCash, bestModel = selectBestTarget()
+                    local remCooldown = math.max(0, nextAllowedShotAt - os.clock())
+                    local caughtSummary = string.format(
+                        "Caught: +%d ($%s)",
+                        sessionCatchCount,
+                        formatCompactCash(sessionCatchCash)
+                    )
+
                     if best then
                         if not currentTarget or currentTarget.Id ~= best.Id then
                             currentTarget = best
@@ -852,29 +1313,86 @@ return function(ctx)
                             targetAcquiredAt = os.clock()
                         end
 
-                        local aimPos = computeEntryAimPosition(best, nil, workspace:GetServerTimeNow())
+                        local aimPos = computeEntryAimPosition(best, bestModel, workspace:GetServerTimeNow())
                         if aimPos then
                             updateScopeZoomForZ(aimPos.Z)
                         end
 
-                        local readyToFire = os.clock() >= nextAllowedShotAt
-                        local aimReady = isAimLocked or ((os.clock() - targetAcquiredAt) >= 0.75)
-                        if readyToFire and aimReady then
-                            local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
-                            local useLucky = false
-                            if LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn then
-                                local okL, resL = pcall(LuckySnipeSwitch_m.isOn)
-                                if okL and type(resL) == "boolean" then
-                                    useLucky = resL
+                        local shownName, tierName, tierColor = getAnimalDisplayMeta(best.Name)
+                        local topHud = string.format(
+                            "Target: %s [%s] • $%s",
+                            shownName,
+                            string.upper(tierName),
+                            formatCompactCash(bestCash)
+                        )
+                        if remCooldown > 0.05 then
+                            updateSnipeHud(
+                                topHud,
+                                tierColor,
+                                string.format("Cooldown %.1fs • %s", remCooldown, caughtSummary),
+                                Colors.Gold
+                            )
+                        else
+                            updateSnipeHud(
+                                topHud,
+                                tierColor,
+                                string.format("%s • %s", isAimLocked and "Locked On — Firing!" or "Aiming...", caughtSummary),
+                                Colors.Success
+                            )
+                        end
+
+                        local readyToFire = remCooldown <= 0
+                        local elapsedLock = os.clock() - targetAcquiredAt
+                        local cinematic = isCinematicSnipeMode()
+
+                        if readyToFire then
+                            if cinematic then
+                                local modelReady = bestModel ~= nil and isAimLocked and isCameraRayHittingModel(bestModel)
+                                if modelReady then
+                                    shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
+                                    lastCinematicFireAt = os.clock()
+                                    nextAllowedShotAt = os.clock() + 1.1
+                                    if not triggerNativeHuntFire() then
+                                        local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
+                                        local useLucky = LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn and LuckySnipeSwitch_m.isOn() or false
+                                        if ShotFx then pcall(function() ShotFx:FireServer(firePos) end) end
+                                        pcall(function() HerdShoot:FireServer(best.Id, useLucky == true) end)
+                                    end
+                                elseif elapsedLock >= 1.8 then
+                                    -- Fallback if 3D model hasn't streamed into HerdView yet so it never stalls
+                                    local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
+                                    local useLucky = false
+                                    if LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn then
+                                        local okL, resL = pcall(LuckySnipeSwitch_m.isOn)
+                                        if okL and type(resL) == "boolean" then useLucky = resL end
+                                    end
+                                    shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
+                                    if ShotFx then pcall(function() ShotFx:FireServer(firePos) end) end
+                                    pulseHuntHitMarker(true)
+                                    nextAllowedShotAt = os.clock() + 0.85
+                                    pcall(function() HerdShoot:FireServer(best.Id, useLucky) end)
+                                end
+                            else
+                                local aimReady = isAimLocked or (elapsedLock >= 0.75)
+                                if aimReady then
+                                    local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
+                                    local useLucky = false
+                                    if LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn then
+                                        local okL, resL = pcall(LuckySnipeSwitch_m.isOn)
+                                        if okL and type(resL) == "boolean" then
+                                            useLucky = resL
+                                        end
+                                    end
+
+                                    shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
+                                    if ShotFx then
+                                        pcall(function() ShotFx:FireServer(firePos) end)
+                                    end
+                                    pulseHuntHitMarker(true)
+                                    nextAllowedShotAt = os.clock() + 0.85
+                                    pcall(function() HerdShoot:FireServer(best.Id, useLucky) end)
                                 end
                             end
-
-                            shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
-                            if ShotFx then
-                                pcall(function() ShotFx:FireServer(firePos) end)
-                            end
-                            nextAllowedShotAt = os.clock() + 0.85
-                            pcall(function() HerdShoot:FireServer(best.Id, useLucky) end)
                         end
                     else
                         currentTarget = nil
@@ -883,27 +1401,29 @@ return function(ctx)
                         if stInfo then
                             updateScopeZoomForZ((stInfo.startZ + stInfo.endZ) * 0.5)
                         end
+                        updateSnipeHud(
+                            "Scanning reachable lanes...",
+                            Colors.TextSecondary,
+                            (remCooldown > 0.05 and string.format("Cooldown %.1fs • ", remCooldown) or "") .. caughtSummary,
+                            remCooldown > 0.05 and Colors.Gold or Colors.Electric
+                        )
                     end
                 end)
                 task.wait(0.08)
             else
                 if wasAutoSniping then
-                    wasAutoSniping = false
-                    currentTarget = nil
-                    currentAimPos = nil
-                    currentAimDir = nil
-                    isAimLocked = false
-                    if Scope_m and Scope_m.setZoomDrag then
-                        pcall(Scope_m.setZoomDrag, nil)
-                    end
+                    Logic.OnAutoSnipeStopped(false)
                 end
                 task.wait(0.25)
             end
         end
         pcall(function() RunService:UnbindFromRenderStep(AUTO_AIM_STEP_NAME) end)
-        if Scope_m and Scope_m.setZoomDrag then
-            pcall(Scope_m.setZoomDrag, nil)
+        Logic.OnAutoSnipeStopped(false)
+        if snipeHudGui and snipeHudGui.Parent then
+            snipeHudGui:Destroy()
         end
+        if snipeKeyConn then snipeKeyConn:Disconnect() end
+        if scopeChangedConn then scopeChangedConn:Disconnect() end
         if killConn then killConn:Disconnect() end
         if refusedConn then refusedConn:Disconnect() end
         if spawnConn then spawnConn:Disconnect() end

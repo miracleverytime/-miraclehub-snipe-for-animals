@@ -26,8 +26,17 @@ return function(ctx)
     -- ====================== PAGE 1: AUTOMATION ======================
     ctx.registerPage("Automation", function()
         local _, snipeContent = CreateSectionCard(" Auto Snipe", 1, Colors.Success)
-        CreateToggle(snipeContent, "Auto Snipe Animals", "autoSnipe",
-            "Auto opens scope, aims at highest-value reachable animal & shoots")
+        local _, _, setAutoSnipeVisual = CreateToggle(snipeContent, "Auto Snipe Animals", "autoSnipe",
+            "Auto opens scope, aims at highest-value reachable animal & shoots",
+            function(state)
+                if not state and Logic.OnAutoSnipeStopped then
+                    Logic.OnAutoSnipeStopped(true)
+                end
+            end)
+        ctx._setAutoSnipeVisual = setAutoSnipeVisual
+        CreateDropdown(snipeContent, "Snipe Mode", Data.SNIPE_MODES, "snipeMode")
+        CreateInfoText(snipeContent, "Quick Stop",
+            "Click [STOP] on the scope bar, press [X], or step off the line to stop.")
         CreateToggle(snipeContent, "Auto Stand at Scope Line", "autoStandScopeLine",
             "Moves you onto the Scope Zone if required by the server")
         CreateDropdown(snipeContent, "Target Stage", Data.STAGE_OPTIONS, "snipeStage")
